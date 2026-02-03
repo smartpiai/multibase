@@ -25,6 +25,7 @@ export interface PortMapping {
 
 export interface InstanceCredentials {
   project_url: string;
+  studio_url: string;
   anon_key: string;
   service_role_key: string;
   postgres_password: string;
@@ -60,6 +61,19 @@ export interface ResourceMetrics {
   timestamp: string;
 }
 
+// Resource Limits for Docker containers
+export interface ResourceLimits {
+  cpus?: number;
+  memory?: number;
+  preset?: 'small' | 'medium' | 'large' | 'custom';
+}
+
+export const RESOURCE_PRESETS: Record<string, ResourceLimits> = {
+  small: { cpus: 0.5, memory: 512, preset: 'small' },
+  medium: { cpus: 1, memory: 1024, preset: 'medium' },
+  large: { cpus: 2, memory: 2048, preset: 'large' },
+};
+
 export interface CreateInstanceRequest {
   name: string;
   basePort?: number;
@@ -67,6 +81,32 @@ export interface CreateInstanceRequest {
   domain?: string;
   protocol?: 'http' | 'https';
   corsOrigins?: string[];
+  templateId?: number;
+  services?: string[];
+  env?: Record<string, string>;
+  resourceLimits?: ResourceLimits;
+}
+
+export interface SystemTemplate {
+  services: {
+    name: string;
+    image?: string;
+    environment?: any;
+    ports?: string[];
+    depends_on?: any;
+  }[];
+  envVars: string[];
+  raw: any;
+}
+
+export interface TemplateConfig {
+  deploymentType: 'localhost' | 'cloud';
+  basePort?: number;
+  domain?: string;
+  protocol?: 'http' | 'https';
+  corsOrigins?: string[];
+  services?: string[];
+  env?: Record<string, string>;
 }
 
 export interface SystemMetrics {
@@ -119,4 +159,43 @@ export interface CreateAlertRuleRequest {
   enabled?: boolean;
   notificationChannels?: string[];
   webhookUrl?: string;
+}
+
+// API Keys
+export interface ApiKey {
+  id: number;
+  userId: number;
+  name: string;
+  keyPrefix: string;
+  scopes: string[]; // e.g. ["instances:read", "*"]
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  usageCount: number;
+  createdAt: string;
+}
+
+export interface CreateApiKeyRequest {
+  name: string;
+  scopes?: string[];
+  expiresIn?: number; // days
+}
+
+export interface CreateApiKeyResponse extends ApiKey {
+  key: string; // The full key (only returned once)
+  warning: string;
+}
+
+export interface InstanceTemplate {
+  id: number;
+  name: string;
+  description?: string;
+  config: any;
+  isPublic: boolean;
+  createdBy: string;
+  creator?: {
+    id: string;
+    username: string;
+  };
+  createdAt: string;
+  updatedAt: string;
 }
