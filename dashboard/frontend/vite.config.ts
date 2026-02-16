@@ -11,30 +11,45 @@ export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, './src')
-    }
+      '@': path.resolve(__dirname, './src'),
+    },
+  },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom', 'react-router-dom'],
+          'query-vendor': ['@tanstack/react-query'],
+          'charts-vendor': ['recharts'],
+          'ui-vendor': ['lucide-react', 'sonner', 'date-fns'],
+          'socket-vendor': ['socket.io-client'],
+        },
+      },
+    },
+    chunkSizeWarningLimit: 600,
   },
   server: {
     host: '0.0.0.0',
     port: FRONTEND_PORT,
     cors: true,
     allowedHosts: ['mission.smartpi.ai', 'localhost', '192.168.1.3', 'host.docker.internal'],
-    // HMR configuration for nginx reverse proxy
-    // Browser auto-detects host, connects via WSS on port 443
-    // Server binds locally, nginx proxies WebSocket connections
-    hmr: {
-      protocol: 'wss',
-      clientPort: 443,
-    },
+    // HMR configuration for nginx reverse proxy (only in production)
+    // Disabled for local development
+    ...(process.env.NODE_ENV === 'production' && {
+      hmr: {
+        protocol: 'wss',
+        clientPort: 443,
+      },
+    }),
     proxy: {
       '/api': {
         target: BACKEND_URL,
-        changeOrigin: true
+        changeOrigin: true,
       },
       '/socket.io': {
         target: BACKEND_URL,
-        ws: true
-      }
-    }
-  }
+        ws: true,
+      },
+    },
+  },
 });

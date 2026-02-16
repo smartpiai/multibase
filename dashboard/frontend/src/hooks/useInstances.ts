@@ -3,6 +3,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { instancesApi, healthApi, metricsApi, logsApi } from '../lib/api';
 import type { CreateInstanceRequest } from '../types';
+import { toast } from 'sonner';
 
 // Query keys
 export const instanceKeys = {
@@ -13,8 +14,20 @@ export const instanceKeys = {
   detail: (name: string) => [...instanceKeys.details(), name] as const,
   health: (name: string) => [...instanceKeys.all, 'health', name] as const,
   metrics: (name: string) => [...instanceKeys.all, 'metrics', name] as const,
-  logs: (name: string, service?: string) =>
-    [...instanceKeys.all, 'logs', name, service] as const,
+  uptime: (name: string, days: number) => [...instanceKeys.all, 'uptime', name, days] as const,
+  logs: (name: string, service?: string) => [...instanceKeys.all, 'logs', name, service] as const,
+};
+
+// ... existing hooks ...
+
+// Get instance uptime stats
+export const useInstanceUptime = (name: string, days: number = 30) => {
+  return useQuery({
+    queryKey: instanceKeys.uptime(name, days),
+    queryFn: () => instancesApi.getUptimeStats(name, days),
+    enabled: !!name,
+    refetchInterval: 60000, // Refetch every minute
+  });
 };
 
 // List all instances
@@ -71,11 +84,11 @@ export const useInstanceMetricsHistory = (
     return ranges[range] || ranges['1h'];
   };
 
-  const since = new Date(Date.now() - getTimeRangeInMs(timeRange)).toISOString();
+  const hours = getTimeRangeInMs(timeRange) / (60 * 60 * 1000);
 
   return useQuery({
     queryKey: [...instanceKeys.metrics(name), 'history', timeRange],
-    queryFn: () => metricsApi.getHistory(name, since, 500),
+    queryFn: () => metricsApi.getHistory(name, { hours }),
     enabled: !!name,
     refetchInterval: 30000, // Refetch every 30 seconds
     staleTime: 20000, // Consider data stale after 20 seconds
@@ -87,9 +100,7 @@ export const useInstanceLogs = (name: string, service?: string, tail = 100) => {
   return useQuery({
     queryKey: instanceKeys.logs(name, service),
     queryFn: () =>
-      service
-        ? logsApi.getService(name, service, tail)
-        : logsApi.getInstance(name, tail),
+      service ? logsApi.getService(name, service, tail) : logsApi.getInstance(name, tail),
     enabled: !!name,
     refetchInterval: 5000,
   });
@@ -136,8 +147,12 @@ export const useStartInstance = () => {
   return useMutation({
     mutationFn: (name: string) => instancesApi.start(name),
     onSuccess: (_, name) => {
+      toast.success(`Instance ${name} started successfully`);
       queryClient.invalidateQueries({ queryKey: instanceKeys.detail(name) });
       queryClient.invalidateQueries({ queryKey: instanceKeys.lists() });
+    },
+    onError: (error: any, name) => {
+      toast.error(error.message || `Failed to start ${name}`);
     },
   });
 };
@@ -149,8 +164,12 @@ export const useStopInstance = () => {
   return useMutation({
     mutationFn: (name: string) => instancesApi.stop(name),
     onSuccess: (_, name) => {
+      toast.success(`Instance ${name} stopped successfully`);
       queryClient.invalidateQueries({ queryKey: instanceKeys.detail(name) });
       queryClient.invalidateQueries({ queryKey: instanceKeys.lists() });
+    },
+    onError: (error: any, name) => {
+      toast.error(error.message || `Failed to stop ${name}`);
     },
   });
 };
@@ -162,8 +181,29 @@ export const useRestartInstance = () => {
   return useMutation({
     mutationFn: (name: string) => instancesApi.restart(name),
     onSuccess: (_, name) => {
+      toast.success(`Instance ${name} restarted successfully`);
       queryClient.invalidateQueries({ queryKey: instanceKeys.detail(name) });
       queryClient.invalidateQueries({ queryKey: instanceKeys.lists() });
+    },
+    onError: (error: any, name) => {
+      toast.error(error.message || `Failed to restart ${name}`);
+    },
+  });
+};
+
+// Recreate instance mutation (applies docker-compose changes)
+export const useRecreateInstance = () => {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (name: string) => instancesApi.recreate(name),
+    onSuccess: (_, name) => {
+      toast.success(`Instance ${name} recreated successfully with latest config`);
+      queryClient.invalidateQueries({ queryKey: instanceKeys.detail(name) });
+      queryClient.invalidateQueries({ queryKey: instanceKeys.lists() });
+    },
+    onError: (error: any, name) => {
+      toast.error(error.message || `Failed to recreate ${name}`);
     },
   });
 };

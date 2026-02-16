@@ -1,16 +1,35 @@
 import Docker from 'dockerode';
-import { DockerContainerInfo, ContainerStats, ServiceStatus, ResourceMetrics } from '../types';
+import { ContainerStats, ServiceStatus, ResourceMetrics } from '../types';
 import { logger } from '../utils/logger';
 
 export class DockerManager {
   private docker: Docker;
 
   constructor(socketPath?: string) {
-    const dockerOptions: Docker.DockerOptions = socketPath
-      ? { socketPath }
-      : process.env.DOCKER_HOST
-      ? { host: process.env.DOCKER_HOST.replace('tcp://', ''), port: 2375 }
-      : { socketPath: '/var/run/docker.sock' };
+    let dockerOptions: Docker.DockerOptions;
+
+    if (socketPath) {
+      dockerOptions = { socketPath };
+    } else if (process.env.DOCKER_HOST) {
+      const dockerHost = process.env.DOCKER_HOST;
+      if (dockerHost.startsWith('npipe://')) {
+        // Windows named pipe
+        dockerOptions = { socketPath: dockerHost.replace('npipe://', '') };
+      } else if (dockerHost.startsWith('tcp://')) {
+        // TCP connection
+        dockerOptions = { host: dockerHost.replace('tcp://', ''), port: 2375 };
+      } else {
+        dockerOptions = { socketPath: dockerHost };
+      }
+    } else {
+      // Auto-detect: Windows named pipe vs Unix socket
+      const isWindows = process.platform === 'win32';
+      const defaultSocket = isWindows ? '//./pipe/docker_engine' : '/var/run/docker.sock';
+      dockerOptions = { socketPath: defaultSocket };
+      logger.info(
+        `Using default Docker socket for ${isWindows ? 'Windows' : 'Linux'}: ${defaultSocket}`
+      );
+    }
 
     this.docker = new Docker(dockerOptions);
   }
@@ -21,8 +40,8 @@ export class DockerManager {
   async listProjectContainers(projectName: string): Promise<Docker.ContainerInfo[]> {
     try {
       const containers = await this.docker.listContainers({ all: true });
-      return containers.filter(container =>
-        container.Names.some(name => name.includes(projectName))
+      return containers.filter((container) =>
+        container.Names.some((name) => name.includes(projectName))
       );
     } catch (error) {
       logger.error(`Error listing containers for project ${projectName}:`, error);
@@ -36,15 +55,13 @@ export class DockerManager {
   async getContainerStats(containerId: string): Promise<ResourceMetrics | null> {
     try {
       const container = this.docker.getContainer(containerId);
-      const stats = await container.stats({ stream: false }) as unknown as ContainerStats;
+      const stats = (await container.stats({ stream: false })) as unknown as ContainerStats;
 
       // Calculate CPU percentage
-      const cpuDelta = stats.cpu_stats.cpu_usage.total_usage -
-                      stats.precpu_stats.cpu_usage.total_usage;
-      const systemDelta = stats.cpu_stats.system_cpu_usage -
-                         stats.precpu_stats.system_cpu_usage;
-      const cpuPercent = (cpuDelta / systemDelta) *
-                        (stats.cpu_stats.online_cpus || 1) * 100;
+      const cpuDelta =
+        stats.cpu_stats.cpu_usage.total_usage - stats.precpu_stats.cpu_usage.total_usage;
+      const systemDelta = stats.cpu_stats.system_cpu_usage - stats.precpu_stats.system_cpu_usage;
+      const cpuPercent = (cpuDelta / systemDelta) * (stats.cpu_stats.online_cpus || 1) * 100;
 
       // Memory in MB
       const memoryMB = stats.memory_stats.usage / (1024 * 1024);
@@ -53,20 +70,65 @@ export class DockerManager {
       let networkRx = 0;
       let networkTx = 0;
       if (stats.networks) {
-        Object.values(stats.networks).forEach(network => {
+        Object.values(stats.networks).forEach((network) => {
           networkRx += network.rx_bytes;
           networkTx += network.tx_bytes;
         });
       }
 
-      // Disk I/O
+      // Disk I/O - Handle both cgroups v1 and v2
       let diskRead = 0;
       let diskWrite = 0;
-      if (stats.blkio_stats.io_service_bytes_recursive) {
-        stats.blkio_stats.io_service_bytes_recursive.forEach(io => {
+
+      // Debug: Log the blkio_stats structure to understand what Docker returns
+      const blkioStats = stats.blkio_stats;
+
+      // cgroups v1 format - io_service_bytes_recursive is an array with operations
+      if (
+        blkioStats?.io_service_bytes_recursive &&
+        blkioStats.io_service_bytes_recursive.length > 0
+      ) {
+        blkioStats.io_service_bytes_recursive.forEach((io) => {
           if (io.op === 'Read') diskRead += io.value;
           if (io.op === 'Write') diskWrite += io.value;
         });
+        logger.debug(`[Disk I/O] cgroups v1 detected: read=${diskRead}, write=${diskWrite}`);
+      }
+      // cgroups v2 - blkio_stats might be empty, check for alternative sources
+      else {
+        // Try to find disk I/O in different possible locations
+        const anyStats = stats as any;
+
+        // Some Docker versions put it under blkio_stats with different keys
+        if (blkioStats && typeof blkioStats === 'object') {
+          const keys = Object.keys(blkioStats);
+          logger.debug(`[Disk I/O] blkio_stats keys: ${keys.join(', ') || 'empty'}`);
+
+          // Check for io_merged_recursive or other arrays
+          for (const key of keys) {
+            const value = (blkioStats as any)[key];
+            if (Array.isArray(value) && value.length > 0) {
+              value.forEach((io: any) => {
+                if (io.op === 'Read' || io.op === 'read') diskRead += io.value || 0;
+                if (io.op === 'Write' || io.op === 'write') diskWrite += io.value || 0;
+              });
+            }
+          }
+        }
+
+        // cgroups v2 alternative: check storage_stats
+        if (diskRead === 0 && diskWrite === 0 && anyStats.storage_stats) {
+          diskRead = anyStats.storage_stats.read_size_bytes || 0;
+          diskWrite = anyStats.storage_stats.write_size_bytes || 0;
+          logger.debug(`[Disk I/O] storage_stats detected: read=${diskRead}, write=${diskWrite}`);
+        }
+
+        // If still 0, log warning for investigation
+        if (diskRead === 0 && diskWrite === 0) {
+          logger.debug(
+            `[Disk I/O] No disk stats found. blkio_stats: ${JSON.stringify(blkioStats)}`
+          );
+        }
       }
 
       return {
@@ -76,7 +138,7 @@ export class DockerManager {
         networkTx,
         diskRead,
         diskWrite,
-        timestamp: new Date()
+        timestamp: new Date(),
       };
     } catch (error) {
       logger.error(`Error getting stats for container ${containerId}:`, error);
@@ -115,18 +177,24 @@ export class DockerManager {
           : 0;
 
         // Get resource metrics (parallelize with inspect if running)
-        const metrics = inspect.State.Running
-          ? await this.getContainerStats(container.Id)
-          : null;
+        const metrics = inspect.State.Running ? await this.getContainerStats(container.Id) : null;
+
+        // Map Docker status to ServiceStatus type
+        let status: 'running' | 'stopped' | 'healthy' | 'unhealthy' | 'starting' = 'stopped';
+        if (inspect.State.Running) {
+          status = 'running';
+        } else if (inspect.State.Status === 'starting') {
+          status = 'starting';
+        }
 
         return {
           name: serviceName,
           containerName,
-          status: inspect.State.Running ? 'running' : 'stopped',
+          status,
           health,
           uptime,
           cpu: metrics?.cpu || 0,
-          memory: metrics?.memory || 0
+          memory: metrics?.memory || 0,
         };
       });
 
@@ -228,8 +296,8 @@ export class DockerManager {
   async restartService(projectName: string, serviceName: string): Promise<void> {
     try {
       const containers = await this.listProjectContainers(projectName);
-      const container = containers.find(c =>
-        this.extractServiceName(c.Names[0].replace('/', ''), projectName) === serviceName
+      const container = containers.find(
+        (c) => this.extractServiceName(c.Names[0].replace('/', ''), projectName) === serviceName
       );
 
       if (!container) {
@@ -259,7 +327,7 @@ export class DockerManager {
         stderr: true,
         tail: options.tail || 100,
         since: options.since,
-        timestamps: options.timestamps !== false
+        timestamps: options.timestamps !== false,
       });
 
       return logs.toString('utf8');
@@ -272,17 +340,14 @@ export class DockerManager {
   /**
    * Stream container logs
    */
-  async streamContainerLogs(
-    containerId: string,
-    callback: (chunk: string) => void
-  ): Promise<void> {
+  async streamContainerLogs(containerId: string, callback: (chunk: string) => void): Promise<void> {
     try {
       const container = this.docker.getContainer(containerId);
       const stream = await container.logs({
         stdout: true,
         stderr: true,
         follow: true,
-        timestamps: true
+        timestamps: true,
       });
 
       stream.on('data', (chunk: Buffer) => {
@@ -301,7 +366,10 @@ export class DockerManager {
   /**
    * Remove project containers
    */
-  async removeProjectContainers(projectName: string, removeVolumes: boolean = false): Promise<void> {
+  async removeProjectContainers(
+    projectName: string,
+    removeVolumes: boolean = false
+  ): Promise<void> {
     try {
       const containers = await this.listProjectContainers(projectName);
 
